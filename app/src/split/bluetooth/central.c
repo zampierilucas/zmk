@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <string.h>
+
 #include <zephyr/types.h>
 #include <zephyr/init.h>
 
@@ -155,6 +157,12 @@ static const struct bt_uuid_128 split_service_uuid = BT_UUID_INIT_128(ZMK_SPLIT_
 struct peripheral_event_wrapper {
     uint8_t source;
     struct zmk_split_transport_peripheral_event event;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_POSITION_TIMESTAMPS)
+    bool has_rx_us;
+    bool has_peripheral_us;
+    uint32_t rx_us;
+    uint32_t peripheral_us;
+#endif
 };
 
 K_MSGQ_DEFINE(peripheral_event_msgq, sizeof(struct peripheral_event_wrapper),
@@ -378,6 +386,13 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
 
     LOG_DBG("[NOTIFICATION] data %p length %u", data, length);
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_POSITION_TIMESTAMPS)
+    uint32_t rx_us = (uint32_t)k_ticks_to_us_floor64(k_uptime_ticks());
+    bool has_peripheral_us = length >= POSITION_STATE_DATA_LEN + sizeof(uint32_t);
+    uint32_t peripheral_us =
+        has_peripheral_us ? sys_get_le32((const uint8_t *)data + POSITION_STATE_DATA_LEN) : 0;
+#endif
+
     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
         slot->changed_positions[i] = ((uint8_t *)data)[i] ^ slot->position_state[i];
         slot->position_state[i] = ((uint8_t *)data)[i];
@@ -396,6 +411,12 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
                                            .position = position,
                                            .pressed = pressed,
                                        }}}};
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_POSITION_TIMESTAMPS)
+                ev.has_rx_us = true;
+                ev.rx_us = rx_us;
+                ev.has_peripheral_us = has_peripheral_us;
+                ev.peripheral_us = peripheral_us;
+#endif
                 k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
                 k_work_submit(&peripheral_event_work);
             }
@@ -1428,10 +1449,141 @@ static int finish_init() {
     return transport_status_cb(&bt_central, split_central_bt_get_status());
 }
 
+static void dispatch_peripheral_event(const struct peripheral_event_wrapper *ev) {
+    LOG_DBG("Trigger key position state change of type %d", ev->event.type);
+    zmk_split_transport_central_peripheral_event_handler(&bt_central, ev->source, ev->event);
+}
+
+#if CONFIG_ZMK_SPLIT_BLE_CENTRAL_REORDER_WINDOW_MS > 0
+
+#define REORDER_WINDOW_US (CONFIG_ZMK_SPLIT_BLE_CENTRAL_REORDER_WINDOW_MS * USEC_PER_MSEC)
+#define REORDER_PENDING_MAX 16
+#define REORDER_RESYNC_US (1000 * USEC_PER_MSEC)
+#define REORDER_DRIFT_SHIFT 14
+#define REORDER_MAX_GAP_US (60 * USEC_PER_SEC)
+
+struct peripheral_clock {
+    bool synced;
+    uint32_t offset_us;
+    uint32_t last_rx_us;
+};
+
+struct pending_peripheral_event {
+    struct peripheral_event_wrapper ev;
+    uint32_t due_us;
+};
+
+static struct peripheral_clock peripheral_clocks[ZMK_SPLIT_BLE_PERIPHERAL_COUNT];
+static struct pending_peripheral_event pending_events[REORDER_PENDING_MAX];
+static size_t pending_count;
+
+static void release_due_events_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(release_due_events_work, release_due_events_cb);
+
+static inline uint32_t now_us(void) { return (uint32_t)k_ticks_to_us_floor64(k_uptime_ticks()); }
+
+static uint32_t peripheral_event_time_us(const struct peripheral_event_wrapper *ev, uint32_t now) {
+    uint32_t rx = ev->has_rx_us ? ev->rx_us : now;
+
+    if (!ev->has_peripheral_us || ev->source >= ZMK_SPLIT_BLE_PERIPHERAL_COUNT) {
+        return rx;
+    }
+
+    struct peripheral_clock *clk = &peripheral_clocks[ev->source];
+    uint32_t sample = rx - ev->peripheral_us;
+
+    uint32_t gap = rx - clk->last_rx_us;
+
+    if (!clk->synced || gap > REORDER_MAX_GAP_US) {
+        clk->offset_us = sample;
+        clk->synced = true;
+    } else {
+        uint32_t allowed = clk->offset_us + (gap >> REORDER_DRIFT_SHIFT);
+        int32_t excess = (int32_t)(sample - allowed);
+
+        if (excess < 0 || excess > REORDER_RESYNC_US) {
+            clk->offset_us = sample;
+        } else {
+            clk->offset_us = allowed;
+        }
+    }
+    clk->last_rx_us = rx;
+
+    uint32_t t = ev->peripheral_us + clk->offset_us;
+    return (int32_t)(t - rx) > 0 ? rx : t;
+}
+
+static void insert_pending_event(const struct peripheral_event_wrapper *ev, uint32_t due) {
+    if (pending_count == REORDER_PENDING_MAX) {
+        dispatch_peripheral_event(&pending_events[0].ev);
+        memmove(&pending_events[0], &pending_events[1],
+                (pending_count - 1) * sizeof(pending_events[0]));
+        pending_count--;
+    }
+
+    size_t pos = pending_count;
+    while (pos > 0 && (int32_t)(pending_events[pos - 1].due_us - due) > 0) {
+        pos--;
+    }
+
+    memmove(&pending_events[pos + 1], &pending_events[pos],
+            (pending_count - pos) * sizeof(pending_events[0]));
+    pending_events[pos].ev = *ev;
+    pending_events[pos].due_us = due;
+    pending_count++;
+}
+
+static void release_due_events(void) {
+    uint32_t now = now_us();
+    size_t released = 0;
+
+    while (released < pending_count && (int32_t)(now - pending_events[released].due_us) >= 0) {
+        dispatch_peripheral_event(&pending_events[released].ev);
+        released++;
+    }
+
+    if (released > 0) {
+        memmove(&pending_events[0], &pending_events[released],
+                (pending_count - released) * sizeof(pending_events[0]));
+        pending_count -= released;
+    }
+
+    if (pending_count > 0) {
+        k_work_reschedule(&release_due_events_work,
+                          K_USEC((uint32_t)(pending_events[0].due_us - now)));
+    }
+}
+
+static void release_due_events_cb(struct k_work *work) { release_due_events(); }
+
 void peripheral_event_work_callback(struct k_work *work) {
     struct peripheral_event_wrapper ev;
     while (k_msgq_get(&peripheral_event_msgq, &ev, K_NO_WAIT) == 0) {
-        LOG_DBG("Trigger key position state change of type %d", ev.event.type);
-        zmk_split_transport_central_peripheral_event_handler(&bt_central, ev.source, ev.event);
+        uint32_t now = now_us();
+        uint32_t due = peripheral_event_time_us(&ev, now) + REORDER_WINDOW_US;
+
+        for (size_t i = pending_count; i > 0; i--) {
+            if (pending_events[i - 1].ev.source == ev.source) {
+                if ((int32_t)(due - pending_events[i - 1].due_us) < 0) {
+                    due = pending_events[i - 1].due_us;
+                }
+                break;
+            }
+        }
+
+        insert_pending_event(&ev, due);
+    }
+
+    release_due_events();
+}
+
+#else
+
+void peripheral_event_work_callback(struct k_work *work) {
+    struct peripheral_event_wrapper ev;
+    while (k_msgq_get(&peripheral_event_msgq, &ev, K_NO_WAIT) == 0) {
+        dispatch_peripheral_event(&ev);
     }
 }
+
+#endif // CONFIG_ZMK_SPLIT_BLE_CENTRAL_REORDER_WINDOW_MS > 0
