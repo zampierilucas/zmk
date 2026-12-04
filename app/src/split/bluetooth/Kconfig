@@ -10,6 +10,14 @@ config ZMK_SPLIT_BLE_PRIORITY
     help
         Lower number priorities transports are favored over higher numbers.
 
+config ZMK_SPLIT_BLE_POSITION_TIMESTAMPS
+    bool "Send the peripheral's key timestamp with each position change"
+    help
+        Peripherals append the time each key state changed to their position
+        notifications, so a central can order key presses from different
+        peripherals by when they happened instead of when they arrived.
+        Centrals and peripherals without it still interoperate.
+
 # Added for backwards compatibility. New shields / board should set `ZMK_SPLIT_ROLE_CENTRAL` only.
 config ZMK_SPLIT_BLE_ROLE_CENTRAL
     bool

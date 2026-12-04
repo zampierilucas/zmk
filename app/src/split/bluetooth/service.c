@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <string.h>
+
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/types.h>
 #include <zephyr/sys/util.h>
@@ -211,14 +213,21 @@ K_THREAD_STACK_DEFINE(service_q_stack, CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_STACK_SIZ
 
 struct k_work_q service_work_q;
 
-K_MSGQ_DEFINE(position_state_msgq, sizeof(char[POS_STATE_LEN]),
+struct position_state_msg {
+    uint8_t state[POS_STATE_LEN];
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_POSITION_TIMESTAMPS)
+    uint32_t timestamp_us;
+#endif
+} __packed;
+
+K_MSGQ_DEFINE(position_state_msgq, sizeof(struct position_state_msg),
               CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE, 4);
 
 void send_position_state_callback(struct k_work *work) {
-    uint8_t state[POS_STATE_LEN];
+    struct position_state_msg msg;
 
-    while (k_msgq_get(&position_state_msgq, &state, K_NO_WAIT) == 0) {
-        int err = bt_gatt_notify(NULL, &split_svc.attrs[1], &state, sizeof(state));
+    while (k_msgq_get(&position_state_msgq, &msg, K_NO_WAIT) == 0) {
+        int err = bt_gatt_notify(NULL, &split_svc.attrs[1], &msg, sizeof(msg));
         if (err) {
             LOG_DBG("Error notifying %d", err);
         }
@@ -228,13 +237,20 @@ void send_position_state_callback(struct k_work *work) {
 K_WORK_DEFINE(service_position_notify_work, send_position_state_callback);
 
 int send_position_state() {
-    int err = k_msgq_put(&position_state_msgq, position_state, K_MSEC(100));
+    struct position_state_msg msg;
+
+    memcpy(msg.state, position_state, sizeof(msg.state));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_POSITION_TIMESTAMPS)
+    sys_put_le32((uint32_t)k_ticks_to_us_floor64(k_uptime_ticks()), (uint8_t *)&msg.timestamp_us);
+#endif
+
+    int err = k_msgq_put(&position_state_msgq, &msg, K_MSEC(100));
     if (err) {
         switch (err) {
         case -EAGAIN: {
             LOG_WRN("Position state message queue full, popping first message and queueing again");
-            uint8_t discarded_state[POS_STATE_LEN];
-            k_msgq_get(&position_state_msgq, &discarded_state, K_NO_WAIT);
+            struct position_state_msg discarded;
+            k_msgq_get(&position_state_msgq, &discarded, K_NO_WAIT);
             return send_position_state();
         }
         default:
