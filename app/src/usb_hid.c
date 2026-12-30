@@ -29,6 +29,8 @@
 #endif // IS_ENABLED(CONFIG_ZMK_HID_INDICATORS)
 
 #include <zmk/event_manager.h>
+#include <zmk/events/usb_conn_state_changed.h>
+#include <zmk/workqueue.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -400,6 +402,45 @@ int zmk_usb_hid_send_battery_report_by_index(uint8_t battery_index) {
 
 // Legacy function for backwards compatibility - sends first battery
 int zmk_usb_hid_send_battery_report() { return zmk_usb_hid_send_battery_report_by_index(0); }
+
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES)
+
+// Reports are otherwise only sent when a level changes, so a host that was not listening at that
+// moment (booting, suspended, unplugged) would not learn the level until the next change.
+#define BATT_RESEND_DELAY K_SECONDS(2)
+
+static bool batt_host_is_listening(void) {
+    return zmk_usb_is_hid_ready() && zmk_usb_get_status() != USB_DC_SUSPEND;
+}
+
+static void batt_resend_work_cb(struct k_work *work) {
+    // The host may have been suspended during the delay, and sending would wake it.
+    if (!batt_host_is_listening()) {
+        return;
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(batt_ifaces); i++) {
+        int err = zmk_usb_hid_send_battery_report_by_index(batt_ifaces[i].battery_index);
+        if (err) {
+            LOG_DBG("Failed to resend battery %d (err %d)", batt_ifaces[i].battery_index, err);
+        }
+    }
+}
+
+static K_WORK_DELAYABLE_DEFINE(batt_resend_work, batt_resend_work_cb);
+
+static int batt_usb_conn_listener(const zmk_event_t *eh) {
+    if (batt_host_is_listening()) {
+        k_work_reschedule_for_queue(zmk_workqueue_lowprio_work_q(), &batt_resend_work,
+                                    BATT_RESEND_DELAY);
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(batt_usb_conn, batt_usb_conn_listener);
+ZMK_SUBSCRIPTION(batt_usb_conn, zmk_usb_conn_state_changed);
+
+#endif // IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES)
 #endif // IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB)
 
 static int zmk_usb_hid_init(void) {
